@@ -22,6 +22,14 @@ REPO = Path(r"C:\Program Files\GYM-W-HALL-2F")
 SCRIPTS = SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 
 
+@pytest.fixture(autouse=True)
+def _reset_plan_cache_each_test():
+    """optional_plan 의 모듈 수준 캐시가 테스트 간 누출되지 않게."""
+    T._reset_plan_cache()
+    yield
+    T._reset_plan_cache()
+
+
 def _task(name, repo=REPO, state="Ready"):
     args = f'"{repo}\\scripts\\hidden.vbs" "{repo}\\scripts\\x.bat"'
     return T.Task(name, args, "1121", state)
@@ -92,6 +100,52 @@ def test_optional_plan_parses_config_once_until_it_changes(tmp_path, monkeypatch
     os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))   # mtime 해상도와 무관하게 '바뀜'
     assert T.optional_plan(tmp_path) == ([], [])
     assert len(calls) == 2
+
+
+def test_optional_plan_caches_parse_errors_too(tmp_path, monkeypatch):
+    """파싱 오류도 캐시 — 같은 mtime 으로 매 호출마다 재파싱·재로깅 안 하도록(리뷰 #2)."""
+    from syncnote import config as C
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("not valid toml =", encoding="utf-8")
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("parse fail")
+
+    monkeypatch.setattr(C, "load", boom)
+    assert T.optional_plan(tmp_path) == ([], [])
+    assert T.optional_plan(tmp_path) == ([], [])
+    assert len(calls) == 1          # 두 번째는 캐시 적중
+
+
+def test_optional_plan_returns_fresh_lists_on_miss_and_hit(tmp_path):
+    """미스/히트 둘 다 새 리스트 — 호출자가 돌려받은 리스트를 바꿔도 캐시가 더럽혀지지 않게(리뷰 #5)."""
+    (tmp_path / "config.toml").write_text("[stream]\nschedule_enabled = true\n", encoding="utf-8")
+    first_flags, first_names = T.optional_plan(tmp_path)    # miss
+    first_flags.append("-Mutated")
+    first_names.append("Bogus")
+    second_flags, second_names = T.optional_plan(tmp_path)  # hit
+    assert "-Mutated" not in second_flags
+    assert "Bogus" not in second_names
+
+
+def test_optional_plan_does_not_fall_back_to_home_on_stat_permission_error(tmp_path, monkeypatch):
+    """stat 이 권한/IO 오류로 실패해도 사용자 홈 기본 설정으로 빠지지 않는다(리뷰 #4)."""
+    from syncnote import config as C
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[stream]\nschedule_enabled = false\n", encoding="utf-8")
+    called_with = []
+    monkeypatch.setattr(C, "load", lambda path=None, **k: called_with.append(path) or {})
+
+    real_stat = Path.stat
+    def flaky_stat(self, *a, **k):
+        if self == cfg_path:
+            raise PermissionError("locked")
+        return real_stat(self, *a, **k)
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    assert T.optional_plan(tmp_path) == ([], [])
+    assert called_with == []    # 홈 fallback(load(None)) 조차 호출 안 함
 
 
 def test_enabled_optional_task_is_healed_when_missing():
