@@ -875,20 +875,42 @@ def pip_install(*, run: Callable = subprocess.run, say: Callable[[str], None] = 
     say = say or _say
     from .recorder import ffmpeg_util
 
+    def _do_pip(force: bool) -> int:
+        args = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check"]
+        if force:
+            args.append("--force-reinstall")
+        args.append("imageio-ffmpeg>=0.5")
+        return run(args, timeout=timeout).returncode
+
     say("pip 로 imageio-ffmpeg 를 설치합니다... (약 40MB)")
     try:
-        p = run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                 "imageio-ffmpeg>=0.5"], timeout=timeout)
+        rc = _do_pip(force=False)
     except (OSError, subprocess.SubprocessError) as exc:
         say(f"      [X] pip 를 실행하지 못했습니다: {exc}")
         return ""
-    if p.returncode != 0:
-        say(f"      [X] pip 설치 실패 (종료 코드 {p.returncode})")
+    if rc != 0:
+        say(f"      [X] pip 설치 실패 (종료 코드 {rc})")
+        return ""
+    ffmpeg_util.reset_cache()
+    exe = ffmpeg_util.pip_ffmpeg()
+    if exe:
+        return exe
+    # pip 이 '이미 설치됨' 으로 보고하지만 패키지 디렉터리가 사라져(dist-info 만 남은
+    # 반쪽 깨진 상태 — Windows 10 19044 급 PC 에서 관찰) 실제 바이너리는 못 찾는 사례.
+    # --force-reinstall 로 한 번 더 시도.
+    say("      pip 가 '이미 설치됨' 이라 했지만 실제 바이너리가 없음 — --force-reinstall 로 재시도")
+    try:
+        rc = _do_pip(force=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        say(f"      [X] 재시도 pip 실행 실패: {exc}")
+        return ""
+    if rc != 0:
+        say(f"      [X] 재시도 pip 설치 실패 (종료 코드 {rc})")
         return ""
     ffmpeg_util.reset_cache()
     exe = ffmpeg_util.pip_ffmpeg()
     if not exe:
-        say("      [X] 설치는 됐지만 쓸 수 있는 ffmpeg 가 없습니다(필요 기능 부족 등)")
+        say("      [X] 재설치 후에도 쓸 수 있는 ffmpeg 가 없습니다(필요 기능 부족 등)")
     return exe or ""
 
 
