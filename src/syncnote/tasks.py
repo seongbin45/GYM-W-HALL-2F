@@ -54,7 +54,18 @@ def script_path(repo: Path | None = None) -> Path:
     return (repo or repo_root()) / "scripts" / "register_tasks.ps1"
 
 
-_plan_cache: dict = {}
+# (키, (플래그 튜플, 이름 튜플)) 하나짜리 캐시. 한 번의 할당으로만 갱신해 읽는 쪽이
+# 새 키 + 옛 계획을 보지 않게 한다. 호출자에겐 매번 새 리스트를 돌려줘 외부 변형으로
+# 캐시가 오염되지 않게 한다.
+_plan_cache: tuple[tuple[str, int | None] | None, tuple[tuple[str, ...], tuple[str, ...]]] = (
+    None, ((), ()),
+)
+
+
+def _reset_plan_cache() -> None:
+    """테스트용: 캐시 초기화."""
+    global _plan_cache
+    _plan_cache = (None, ((), ()))
 
 
 def optional_plan(repo: Path | None = None) -> tuple[list[str], list[str]]:
@@ -64,21 +75,33 @@ def optional_plan(repo: Path | None = None) -> tuple[list[str], list[str]]:
     (recording.terminal.schedule_at / stream.schedule_enabled)로 켜면 자동 등록되고, 지워지거나
     꺼지거나 옛 경로를 가리켜도 EXPECTED 처럼 자동 치유된다. 끄면(기본) 아무 영향 없음.
     """
+    global _plan_cache
     cfg_path = (repo or repo_root()) / "config.toml"
+    # FileNotFoundError 만 '없음'으로 처리. 권한/일시적 IO 오류에 사용자 홈 기본 설정으로
+    # 빠지면, 운영자가 끈 선택 작업이 켜진 것처럼 등록되어 나타날 수 있음.
     try:
-        mtime = cfg_path.stat().st_mtime_ns
-    except OSError:
-        mtime = None
+        mtime: int | None = cfg_path.stat().st_mtime_ns
+        present = True
+    except FileNotFoundError:
+        mtime, present = None, False
+    except OSError as exc:
+        # stat 이 EACCES/SMB 글리치 등으로 실패해도 파일 자체는 있을 수 있다. 이 경우
+        # 설정을 신뢰할 수 없으므로 안전하게 '아무것도 안 함'을 돌려주고 캐시도 하지 않는다.
+        log.debug("config.toml stat 실패(%s) — 선택 작업은 건드리지 않음", exc)
+        return [], []
     key = (str(cfg_path), mtime)
     # 명령마다 도는 배경 점검(check)이 매번 설정을 다시 파싱하지 않게 — 파일이 바뀌면(mtime) 다시 읽음.
-    if _plan_cache.get("key") == key:
-        flags, names = _plan_cache["plan"]
-        return list(flags), list(names)
+    cached_key, cached_plan = _plan_cache
+    if cached_key == key:
+        flags_t, names_t = cached_plan
+        return list(flags_t), list(names_t)
     try:
         from . import config as _config
-        cfg = _config.load(str(cfg_path) if mtime is not None else None, lenient=True)
+        cfg = _config.load(str(cfg_path) if present else None, lenient=True)
     except Exception as exc:                 # noqa: BLE001 — 설정을 못 읽으면 선택 작업은 건드리지 않음
         log.debug("선택 작업 설정을 읽지 못했습니다: %s", exc)
+        # 오류 상태도 캐시. 안 그러면 같은 mtime 으로 매 호출마다 다시 파싱·로깅한다.
+        _plan_cache = (key, ((), ()))
         return [], []
     flags: list[str] = []
     names: list[str] = []
@@ -89,7 +112,8 @@ def optional_plan(repo: Path | None = None) -> tuple[list[str], list[str]]:
     if bool(cfg.get("stream.schedule_enabled", False)):
         flags.append("-Stream")
         names.append("StreamSchedule")
-    _plan_cache["key"], _plan_cache["plan"] = key, (tuple(flags), tuple(names))
+    # 원자적 한 번 할당: 두 번째 스레드가 '새 키 + 옛 계획'을 보는 창을 없앤다.
+    _plan_cache = (key, (tuple(flags), tuple(names)))
     return flags, names
 
 
