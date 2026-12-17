@@ -152,7 +152,8 @@ class RecordingSession:
         # (micdsp.py), "device" = 예전처럼 장치(제조사 APO) 처리를 그대로 녹음.
         from . import micdsp, wasapi_mode
         self.mic_dsp = micdsp.from_config(cfg)
-        wasapi_mode.set_raw(self.mic_dsp is not None)
+        # "off" 도 RAW — 스위치를 끄면 프로그램 처리와 함께 장치(제조사) 처리도 끕니다.
+        wasapi_mode.set_raw(micdsp.raw_capture(cfg))
         self.use_vad = bool(cfg.get("recording.audio.use_vad", False))
         self._vad_detector = None
         if self.use_vad:

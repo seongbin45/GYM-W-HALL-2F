@@ -117,6 +117,40 @@
 `[출처]` 짧은 구간으로 너무 잘게 나누지 않는다. 단어의 앞뒤가 서로 다른 구간에 걸리면
 한쪽이 누락된다. 분할 경계에 앞뒤 문맥을 남기고 최종 타임스탬프를 조정한다.
 
+### 2026-12-18 제조사 처리 전수 조사(공개 자료 수준)와 정규화 보강
+
+`[확인]` Realtek APO 의 소스는 공개되지 않습니다. 바이너리를 디스어셈블해 알고리즘을 옮기는 것은
+라이선스·저작권 문제가 있어 하지 않고, **읽을 수 있는 것은 전부** 봤습니다: 드라이버 INF, 레지스트리
+튜닝 값, DLL 의 버전·문자열(RTTI 클래스 이름), DSP 확장, Microsoft 공개 APO 문서.
+
+| 층 | 패키지 | 녹음 소리에 하는 일 |
+|---|---|---|
+| 인텔 DMIC 기본 | `intcdmic.inf` | APO 없음(KS 프록시만). DMIC 1/2/4개 × 48kHz × 16/24비트 토폴로지 |
+| 인텔 DSP 확장 | `intcoed_oemlibpath.inf`(Realtek) | DSP 라이브러리: 스피커 보호·EQ·DRC — **재생 쪽** |
+| 인텔 MVA | `intelmvaextension.inf` | 호출어(Cortana, ko-KR 은 Bixby) — 별도 핀, 녹음 소리 무관 |
+| Realtek APO 결합 | `intcdmicext_samsung.inf` | SFX / MFX(볼륨 → 본처리 → 역볼륨) / EFX / 호출어 MFX, DEFAULT·SPEECH·COMMUNICATIONS 모드 |
+| 삼성 모델 | `intcdmicextm_samsung_g5-x.inf` | BSS 기능 UI: SpeakerTrack · StudioHQ Uni/Omni/Stereo · AINS(인공지능 잡음 억제) 단계 |
+| 삼성 튜닝 | `intcdmicextt_samsung_144dc1da.inf` | **가짜 볼륨 노드**(Windows 마이크 볼륨 = 소프트웨어 0~+20 dB, 기본 +18.5, 0.5 dB 단위) · **마이크 EQ**(+2.3 dB@4.5kHz, −4 dB@10.8kHz, 모드에 따라 평탄) |
+
+DLL 안의 이름으로 본 처리 구성: 통합 잡음 감소 틀(ITG NR — 단일·다중 마이크 억제, 말소리 존재
+확률(PH1)·SNR·이득 보정), 음원 검출·추적(SDT, GCC), 공간 모드 선택, 여러 판의 에코 제거 + **에코 지연
+추정**(EchoDelayEst) + 남은 에코 제거 + 신경망 에코 제거, 신경망 잡음 억제(RNN 마스크·LSTM·GRU),
+**잡음 게이트**(NoiseGate — 비트 0 을 만든 것), 마이크 보정(RTMicCal), 저음 차단(HPF), 리미터, 노트북
+모델별 튜닝(CModel_AExx).
+
+`[확인]` 정규화 보강(어느 장치든 같은 결과가 나오도록):
+
+| 항목 | 이유 | 결과 |
+|---|---|---|
+| `mic_processing = "off"` | 스위치를 끄면 장치 처리도 끔(RAW, 처리 없음) | 실기: 6개 효과 끈 채 녹음, 비트 0 없음 |
+| 장치 처리 보고 | 어떤 PC 든 마이크마다 효과·RAW 지원을 로그·`devices` 에 | 실기: "장치 처리 6개(…) · RAW 지원" |
+| 에코 지연 추정(GCC-PHAT) | USB·블루투스 스피커는 250ms 필터 창 밖 | 400ms: −37.7 → −63.6, 600ms: −32.4 → −60.7 dBFS |
+| 마이크 보정 | 배열 마이크 감도 차이 | 12 dB 차이에서도 두 채널 평균 세기 유지 |
+| 출력 리미터 | 빔포밍 후 1.0 넘는 것 | 1.0 넘지 않음, 0.9 위만 부드럽게 |
+| 넣지 않음 | 잡음 게이트(작은 말 지움), OEM EQ(노트북별 색), 호출어, 말소리 존재 확률 이득(시험했으나 차이 없음) | — |
+
+`[확인]` RAW 에서는 가짜 볼륨(+18.5 dB)이 적용되지 않습니다. 크기는 합칠 때 자동 증폭이 맞춥니다.
+
 ### 이 프로젝트의 파라미터
 
 `[확인]` `[transcribe.vad]` — faster-whisper 내부 Silero 에 그대로 전달된다.

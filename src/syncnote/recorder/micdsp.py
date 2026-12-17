@@ -138,6 +138,74 @@ class _MDF:
         return e, y.astype(np.float32)
 
 
+class _DelayEstimator:
+    """스피커 → 마이크 에코가 몇 ms 뒤에 오는지(GCC-PHAT). 1초마다 최근 3초로 잽니다.
+
+    장치마다 지연이 다릅니다 — 노트북 스피커 ~110~145ms(실측), USB·블루투스 스피커는 200~500ms.
+    에코 제거 필터는 250ms 만 보므로, 그보다 늦게 오는 에코는 통째로 못 뺍니다. Realtek 도 같은 문제로
+    지연 추정(EchoDelayEst)을 따로 둡니다. 16kHz 로 줄여 계산해 가볍습니다(1초에 한 번 FFT 2개).
+    """
+
+    def __init__(self, sr: int, max_ms: float = 1000.0, win_s: float = 3.0) -> None:
+        self.dec = max(1, sr // 16000)
+        self.fs = sr / self.dec
+        self.max_lag = int(max_ms / 1000 * self.fs)
+        self.n = int(win_s * self.fs)
+        self.mic = np.zeros(0, np.float32)
+        self.ref = np.zeros(0, np.float32)
+        self._pm = np.zeros(0, np.float32)
+        self._pr = np.zeros(0, np.float32)
+        self._mc: list[np.ndarray] = []
+        self._rc: list[np.ndarray] = []
+        self.since = 0
+        self.every = int(self.fs)
+        self.last: float | None = None          # 마지막으로 잰 지연(ms)
+        self.agree = 0                          # 같은 값이 연달아 나온 횟수
+
+    def push(self, mic: np.ndarray, ref: np.ndarray) -> float | None:
+        """HOP 블록(모노)을 넣습니다. 믿을 만한 지연(ms)이 두 번 연달아 같게 나오면 그 값을 돌려줍니다."""
+        d = self.dec
+        # HOP(512)은 3 으로 나누어떨어지지 않습니다 — 남는 샘플을 다음 블록에 붙여야 신호가 끊기지 않음
+        # (버리면 블록마다 2샘플씩 빠져 상관이 무너져 한 번도 못 쟀음)
+        pm = np.concatenate([self._pm, mic])
+        pr = np.concatenate([self._pr, ref])
+        n = (len(pm) // d) * d
+        self._pm, self._pr = pm[n:], pr[n:]
+        # 블록마다 3초짜리 배열을 다시 만들면 처리가 2배 느려졌음 — 모아 두었다가 잴 때만 합칩니다
+        self._mc.append(pm[:n].reshape(-1, d).mean(axis=1))
+        self._rc.append(pr[:n].reshape(-1, d).mean(axis=1))
+        self.since += n // d
+        if self.since < self.every:
+            return None
+        self.since = 0
+        self.mic = np.concatenate([self.mic, *self._mc])[-self.n:]
+        self.ref = np.concatenate([self.ref, *self._rc])[-self.n:]
+        self._mc, self._rc = [], []
+        if len(self.mic) < self.n:
+            return None
+        if float(np.mean(self.ref ** 2)) < 1e-7:               # 재생이 거의 없으면 안 잼
+            return None
+        size = 1 << int(np.ceil(np.log2(2 * self.n)))
+        M = np.fft.rfft(self.mic, size)
+        R = np.fft.rfft(self.ref, size)
+        G = M * np.conj(R)
+        c = np.fft.irfft(G / (np.abs(G) + 1e-12), size)[: self.max_lag]   # 마이크가 늦는 쪽만
+        k = int(np.argmax(c))
+        peak = float(c[k])
+        # 방 울림은 수십 ms 에 걸쳐 퍼져 있어, 그 안의 다른 탭은 경쟁 봉우리가 아닙니다(±80ms 제외).
+        # 그 바깥의 가장 큰 값보다 뚜렷이(1.5배) 커야 믿습니다. 최대 탭은 울림 안에서 몇 ms 씩 옮겨 다니므로
+        # (실측 403~410ms) 15ms 안이면 같은 값으로 봅니다.
+        w = int(0.08 * self.fs)
+        side = np.delete(c, range(max(0, k - w), min(len(c), k + w + 1)))
+        if peak < 0.03 or (len(side) and peak < 1.5 * float(np.max(side))):
+            self.agree = 0
+            return None
+        ms = k / self.fs * 1000.0
+        self.agree = self.agree + 1 if (self.last is not None and abs(ms - self.last) < 15) else 1
+        self.last = ms
+        return ms if self.agree >= 2 else None
+
+
 class MicDSP:
     """빔포밍 → 에코 제거 → 저음 차단 → 잡음 억제. 블록을 넣으면 처리된 모노 샘플이 나옵니다."""
 
@@ -163,6 +231,11 @@ class MicDSP:
         # 에코 제거(채널마다 MDF). 기준 소리가 있을 때만 배웁니다.
         self.ref = ref if aec else None
         self.mdf = [_MDF(HOP, aec_tail_ms, self.sr, aec_mu) for _ in range(2)] if aec else []
+        self.aec_args = (HOP, aec_tail_ms, self.sr, aec_mu)
+        self.tail_ms = float(aec_tail_ms)
+        # 에코가 늦게 오는 장치(USB·블루투스 스피커): 기준을 이만큼 늦춰 필터 창(tail) 안에 넣음
+        self.bulk = 0                                        # 샘플
+        self.delay = _DelayEstimator(self.sr) if aec else None
         # 잡음 억제(최소 통계: 짧게 평활한 파워의 1.5초 최솟값 × 보정)
         self.ns_floor = 10 ** (-abs(float(ns_db)) / 20) if ns_db else 1.0
         self.S = np.zeros(nb, np.float32)
@@ -206,7 +279,11 @@ class MicDSP:
         if pr < pl * 1e-2:
             return one, 0 * one
         phase = self.cross / (np.abs(self.cross) + 1e-20)
-        return 0.5 * one, 0.5 * phase
+        # 마이크 보정(Realtek RTMicCal 과 같은 목적): 두 마이크의 감도가 다르면(부품 편차·가림) 단순 평균은
+        # 약한 쪽 잡음을 똑같이 섞습니다. 전체 세기로 맞춘 뒤 더하고, 합친 세기는 두 채널 평균에 둡니다.
+        gl = float(np.sqrt((pl + pr) / (2.0 * pl + 1e-30)))
+        gr = float(np.sqrt((pl + pr) / (2.0 * pr + 1e-30)))
+        return 0.5 * gl * one, 0.5 * gr * phase
 
     # 시스템 트랙 스레드가 늦으면 기다립니다(최대 이만큼 쌓일 때까지). 그 뒤엔 기준 없이 진행.
     MAX_WAIT_SEC = 0.5
@@ -227,12 +304,25 @@ class MicDSP:
         if self.ref is None or self.ref.t0 is None or self.t0 is None:
             return blk, np.zeros_like(blk)
         offset = int(round((self.t0 - self.ref.t0) * self.sr))
-        r = self.ref.read(start + offset, HOP)
+        r = self.ref.read(start + offset - self.bulk, HOP)
         active = float(np.mean(r * r)) > self.REF_ACTIVE
+        if self.delay is not None:
+            ms = self.delay.push(blk.mean(axis=1), self.ref.read(start + offset, HOP))
+            if ms is not None:
+                self._retarget(ms)
         if active:
             self.stats["echo_frames"] += 1
         outs = [m.step(blk[:, c], r, active) for c, m in enumerate(self.mdf)]
         return (np.stack([o[0] for o in outs], axis=1), np.stack([o[1] for o in outs], axis=1))
+
+    def _retarget(self, ms: float) -> None:
+        """잰 지연이 필터 창 밖이면 기준을 늦추고(앞 60ms 는 남김) 필터를 새로 배웁니다."""
+        lo = self.bulk / self.sr * 1000.0
+        if lo + 10.0 <= ms <= lo + self.tail_ms - 60.0:
+            return                                          # 이미 창 안 — 그대로
+        self.bulk = int(max(0.0, ms - 60.0) / 1000.0 * self.sr)
+        self.mdf = [_MDF(*self.aec_args) for _ in range(2)]
+        self.stats["delay_ms"] = round(ms, 1)
 
     def _ns(self, E: np.ndarray, Yb: np.ndarray | None = None) -> np.ndarray:
         """정상 잡음 + 남은 에코를 줄입니다(Wiener 이득, 바닥 = ns_db).
@@ -259,6 +349,8 @@ class MicDSP:
         total = self.noise + self.R
         post = P / (total + 1e-20)
         prio = 0.98 * self.prev_clean / (total + 1e-20) + 0.02 * np.maximum(post - 2.0, 0.0)
+        # 말소리 존재 확률 이득(OM-LSA)도 시험했지만 이 처리에서는 차이가 없었습니다(2026-12-18, 정상 잡음 +
+        # 말소리 -40/-50/-55 dBFS: WER·말 사이 잡음 모두 Wiener 와 같음 — 말 사이는 이미 바닥, 말할 때는 p≈1).
         g = np.maximum(prio / (1.0 + prio), self.ns_floor)
         self.prev_clean = (g ** 2) * P
         return E * g
@@ -296,6 +388,12 @@ class MicDSP:
                 self.y_buf = self.y_buf[HOP:]
                 self.stats["frames"] += 1
         y = np.concatenate(out) if out else np.zeros(0, np.float32)
+        # 출력 리미터(Realtek SLimiter 자리): 빔포밍·위상 정렬로 원본보다 커질 수 있음. 0.9 위만 부드럽게
+        # 눌러 1.0 을 넘지 않게(그대로 자르면 찢어지는 소리).
+        big = np.abs(y) > 0.9
+        if big.any():
+            y = y.copy()
+            y[big] = np.sign(y[big]) * (0.9 + 0.1 * np.tanh((np.abs(y[big]) - 0.9) / 0.1))
         if self._skip:
             cut = min(self._skip, len(y))
             y, self._skip = y[cut:], self._skip - cut
@@ -315,14 +413,36 @@ class MicDSP:
         return np.concatenate(tail) if tail else np.zeros(0, np.float32)
 
 
-def from_config(cfg, prefix: str = "recording.audio") -> dict | None:
-    """MicDSP 인자(dict) 또는 None(처리 안 함 = 장치 처리 그대로).
+def processing_mode(cfg, prefix: str = "recording.audio") -> str:
+    """<prefix>.mic_processing 을 셋 중 하나로: "program" | "off" | "device".
 
-    <prefix>.mic_processing: "program"(기본) | "device"
+    "program"(기본) = 장치 처리 끔(RAW) + 프로그램 처리. "off"(또는 false) = 장치 처리도 프로그램 처리도
+    끔(마이크가 받은 그대로). "device" = 예전처럼 장치(제조사) 처리를 그대로 녹음.
+    """
+    raw = cfg.get(f"{prefix}.mic_processing", "program")
+    if raw is False:
+        return "off"
+    if raw is True or raw is None:
+        return "program"
+    mode = str(raw).strip().lower()
+    if mode in ("off", "none", "false", "0", "raw"):
+        return "off"
+    if mode == "device":
+        return "device"
+    return "program"
+
+
+def raw_capture(cfg, prefix: str = "recording.audio") -> bool:
+    """마이크를 RAW(장치 처리 끔)로 열지. "device" 일 때만 False."""
+    return processing_mode(cfg, prefix) != "device"
+
+
+def from_config(cfg, prefix: str = "recording.audio") -> dict | None:
+    """MicDSP 인자(dict) 또는 None(프로그램 처리 안 함). "program" 일 때만 dict.
+
     <prefix>.mic_dsp_highpass_hz(90, 0 = 끔) · mic_dsp_aec(true) · mic_dsp_ns_db(20, 0 = 끔)
     """
-    mode = str(cfg.get(f"{prefix}.mic_processing", "program") or "program").strip().lower()
-    if mode != "program":
+    if processing_mode(cfg, prefix) != "program":
         return None
     return {
         "highpass_hz": float(cfg.get(f"{prefix}.mic_dsp_highpass_hz", 90.0)),

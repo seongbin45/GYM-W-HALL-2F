@@ -106,10 +106,15 @@ def _note(name: str, what: str) -> None:
         before = _status.get(name)
         _status[name] = what
     if before != what:
+        try:
+            fx = describe_effects(name)
+        except Exception:  # noqa: BLE001 — 조사 실패는 로그만 빠짐
+            fx = ""
+        fx = f" [{fx}]" if fx else ""
         if what == "raw":
-            log.info("마이크 '%s': 장치 처리 끔(RAW) — 소리 처리는 프로그램이 똑같이 합니다.", name)
+            log.info("마이크 '%s': 장치 처리 끔(RAW)%s", name, fx)
         else:
-            log.warning("마이크 '%s': RAW 모드를 못 써 장치 처리를 그대로 녹음합니다 — %s", name, what)
+            log.warning("마이크 '%s': RAW 모드를 못 써 장치 처리를 그대로 녹음합니다 — %s%s", name, what, fx)
 
 
 def set_raw(enabled: bool) -> bool:
@@ -123,3 +128,113 @@ def set_raw(enabled: bool) -> bool:
 def status() -> dict[str, str]:
     with _lock:
         return dict(_status)
+
+
+# ---------------------------------------------------------------------
+# 장치 처리(APO) 조사 — 어느 제조사든 같은 방식(레지스트리)으로 읽습니다.
+# ---------------------------------------------------------------------
+# 2026-12-18 개발 PC 조사(공개된 것만 — INF·레지스트리·DLL 문자열, 디스어셈블 안 함):
+#   인텔 DMIC 기본 드라이버(intcdmic.inf)에는 APO 가 없고, 삼성용 Realtek 확장 INF 4개가 붙어
+#   Realtek APO(RtkIntU642.dll)를 SFX / MFX(볼륨→본처리→역볼륨) / EFX / 호출어 MFX 에 끼웁니다.
+#   인텔 DSP 쪽 확장(OEM 라이브러리: 스피커 보호·EQ·DRC, MVA: 호출어)은 녹음 소리를 바꾸지 않습니다.
+#   그래서 녹음 처리는 전부 사용자 모드 APO 이고, RAW 모드가 전부 끕니다.
+_MMDEV_CAPTURE = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+_PK_DESC = "{a45c254e-df1c-4efd-8020-67d146a850e0},2"          # '마이크 배열'
+_PK_IFACE = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"         # '디지털 마이크용 …'
+_PK_RAW_SUPPORTED = "{8943b373-388c-4395-b557-bc6dbaffafdb},2"
+_PK_DISABLE_SYSFX = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5"
+_FX_SLOTS = {                                                   # PKEY_FX_* / PKEY_CompositeFX_*
+    5: "SFX", 6: "MFX", 7: "EFX", 13: "SFX", 14: "MFX", 15: "EFX",
+    8: "호출어 SFX", 9: "호출어 MFX", 10: "호출어 EFX", 16: "호출어 SFX", 17: "호출어 MFX",
+    18: "호출어 EFX",
+}
+_FX_FMT = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d}"
+
+
+def _reg_values(winreg, root, path: str) -> dict:
+    out = {}
+    try:
+        with winreg.OpenKey(root, path) as k:
+            i = 0
+            while True:
+                try:
+                    name, val, _t = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                out[name.lower()] = val
+                i += 1
+    except OSError:
+        pass
+    return out
+
+
+def _apo_name(winreg, clsid: str) -> str:
+    vals = _reg_values(winreg, winreg.HKEY_LOCAL_MACHINE,
+                       rf"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{clsid}")
+    return str(vals.get("friendlyname") or clsid)
+
+
+def endpoint_effects(name: str) -> dict | None:
+    """녹음 장치 이름(soundcard 의 mic.name)으로 장치 처리 정보를 읽습니다. 못 찾거나 Windows 가 아니면 None.
+
+    {"effects": [("SFX", "CRtkRecSFX"), ...], "raw_supported": True/False/None, "sysfx_disabled": bool}
+    """
+    if sys.platform != "win32" or not name:
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    want = str(name).strip().lower()
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _MMDEV_CAPTURE)
+    except OSError:
+        return None
+    with root:
+        i = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(root, i)
+            except OSError:
+                return None
+            i += 1
+            base = rf"{_MMDEV_CAPTURE}\{sub}"
+            props = _reg_values(winreg, winreg.HKEY_LOCAL_MACHINE, base + r"\Properties")
+            label = f"{props.get(_PK_DESC, '')} ({props.get(_PK_IFACE, '')})".strip().lower()
+            if want != label and want not in label:
+                continue
+            fx = _reg_values(winreg, winreg.HKEY_LOCAL_MACHINE, base + r"\FxProperties")
+            effects = []
+            for key, val in fx.items():
+                if not key.startswith(_FX_FMT):
+                    continue
+                try:
+                    slot = _FX_SLOTS.get(int(key.rsplit(",", 1)[1]))
+                except ValueError:
+                    slot = None
+                if not slot:
+                    continue
+                for clsid in (val if isinstance(val, list) else [val]):
+                    clsid = str(clsid).strip()
+                    if clsid and clsid.strip("{}0-"):
+                        effects.append((slot, _apo_name(winreg, clsid)))
+            raw = props.get(_PK_RAW_SUPPORTED)
+            raw_ok = None
+            if isinstance(raw, (bytes, bytearray)) and len(raw) >= 10:
+                raw_ok = raw[8:10] != b"\x00\x00"                     # VT_BOOL: 0xFFFF = 참
+            return {"effects": effects, "raw_supported": raw_ok,
+                    "sysfx_disabled": bool(props.get(_PK_DISABLE_SYSFX) or
+                                           fx.get(_PK_DISABLE_SYSFX))}
+
+
+def describe_effects(name: str) -> str:
+    """사람이 읽을 한 줄. 정보를 못 읽으면 ""."""
+    info = endpoint_effects(name)
+    if info is None:
+        return ""
+    if not info["effects"]:
+        return "장치 처리 없음"
+    names = ", ".join(sorted({n for _s, n in info["effects"]}))
+    raw = {True: "RAW 지원", False: "RAW 미지원", None: "RAW 지원 여부 모름"}[info["raw_supported"]]
+    off = " · 오디오 향상 꺼짐" if info["sysfx_disabled"] else ""
+    return f"장치 처리 {len(info['effects'])}개({names}) · {raw}{off}"

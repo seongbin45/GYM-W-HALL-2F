@@ -111,8 +111,8 @@ def test_small_delay_between_array_mics_does_not_notch_the_voice():
 
 # --- 에코 제거 -------------------------------------------------------------------
 def _room(ref, delay_ms=110):
-    h = np.zeros(int(0.2 * SR), np.float32)
     k = int(delay_ms / 1000 * SR)
+    h = np.zeros(k + 3000, np.float32)
     h[k:k + 3000] = rng.standard_normal(3000) * np.exp(-np.arange(3000) / 500) * 0.03
     return np.convolve(ref, h)[:len(ref)].astype(np.float32)
 
@@ -148,6 +148,63 @@ def test_without_playback_the_echo_canceller_does_nothing():
     assert d.stats["echo_frames"] == 0
 
 
+@pytest.mark.parametrize("delay_ms", [400, 700])
+def test_late_echo_from_bluetooth_or_usb_speakers_is_found_and_removed(delay_ms):
+    """에코 제거 필터는 250ms 만 봅니다. 그보다 늦게 오는 에코(USB·블루투스 스피커)는 지연을 재서(GCC-PHAT)
+    기준을 늦춰 맞춥니다. 실측(실제 재생음 + 방 울림): 400ms 에서 -37.7 → -47.1, 600ms 에서 -32.4 → -44.9 dBFS."""
+    n = SR * 14
+    ref = (np.convolve(rng.standard_normal(n), np.ones(8) / 8, "same") * 0.2).astype(np.float32)
+    echo = _room(ref, delay_ms=delay_ms)
+    noise = (rng.standard_normal(n) * 3e-4).astype(np.float32)
+    late = slice(10 * SR, 14 * SR)
+    results = {}
+    for est in (False, True):
+        rb = M.RefBuffer(SR)
+        d = M.MicDSP(SR, highpass_hz=0, ns_db=0, res=0.0, ref=rb, started_at=1000.0)
+        if not est:
+            d.delay = None
+        y = _run(d, _stereo(echo + noise), ref=rb, ref_sig=_stereo(ref), t0=1000.0)
+        results[est] = (_db(y[late]), d.stats.get("delay_ms"))
+    assert results[False][0] > _db(echo[late]) - 3                # 추정 없이는 거의 못 뺌
+    assert results[True][0] < _db(echo[late]) - 12                # 추정하면 뺌(재는 데 몇 초 걸림)
+    assert results[True][1] == pytest.approx(delay_ms, abs=20)
+
+
+def test_delay_estimator_stays_quiet_without_an_echo_path():
+    est = M._DelayEstimator(SR)
+    ref = (rng.standard_normal(SR * 8) * 0.1).astype(np.float32)
+    mic = (rng.standard_normal(SR * 8) * 0.003).astype(np.float32)      # 에코 없음(방 소음만)
+    got = [est.push(mic[i:i + 512], ref[i:i + 512]) for i in range(0, len(ref) - 512, 512)]
+    assert all(v is None for v in got)
+
+
+def test_mismatched_array_mics_are_calibrated_before_combining():
+    """두 마이크 감도가 다르면(실제 부품 편차·손가락으로 가림) 단순 평균은 약한 쪽을 덜 반영합니다."""
+    t = np.arange(SR * 3) / SR
+    voice = (0.1 * np.sin(2 * np.pi * 600 * t)).astype(np.float32)
+    x = np.stack([voice, 0.25 * voice], axis=1)                     # 오른쪽이 12 dB 약함
+    y = _run(M.MicDSP(SR, highpass_hz=0, aec=False, ns_db=0), x)
+    mid = slice(SR, 2 * SR)
+    expect = _db(np.sqrt((voice ** 2 + (0.25 * voice) ** 2) / 2))   # 두 채널 평균 세기
+    assert abs(_db(y[mid]) - expect) < 1
+
+
+def test_output_limiter_never_exceeds_full_scale():
+    t = np.arange(SR) / SR
+    loud = (1.3 * np.sin(2 * np.pi * 200 * t)).astype(np.float32)
+    y = _run(M.MicDSP(SR, highpass_hz=0, aec=False, ns_db=0), _stereo(loud))
+    assert np.abs(y).max() <= 1.0
+    assert np.abs(y).max() > 0.9                                     # 누르되 죽이지는 않음
+
+
+def test_effect_report_is_empty_off_windows(monkeypatch):
+    from syncnote.recorder import wasapi_mode as W
+
+    monkeypatch.setattr(W.sys, "platform", "linux")
+    assert W.endpoint_effects("마이크") is None
+    assert W.describe_effects("마이크") == ""
+
+
 def test_refbuffer_aligns_by_time_and_fills_missing_with_zeros():
     rb = M.RefBuffer(SR, keep_sec=1.0)
     rb.push(np.arange(SR, dtype=np.float32), t_end=101.0)                    # 샘플 0 = 100.0초
@@ -179,6 +236,21 @@ def _cfg(**over):
 def test_config_default_is_program_processing():
     assert M.from_config(_cfg()) == {"highpass_hz": 90.0, "aec": True, "ns_db": 20.0}
     assert M.from_config(_cfg(**{"recording.audio.mic_processing": "device"})) is None
+    assert M.raw_capture(_cfg()) is True
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", False, "none", "raw"])
+def test_switching_processing_off_also_turns_the_device_processing_off(value):
+    """스위치를 끄면 프로그램 처리만이 아니라 장치(제조사) 처리도 끕니다 — 마이크가 받은 그대로(RAW)."""
+    cfg = _cfg(**{"recording.audio.mic_processing": value})
+    assert M.processing_mode(cfg) == "off"
+    assert M.from_config(cfg) is None                 # 프로그램 처리 없음
+    assert M.raw_capture(cfg) is True                 # 장치 처리도 끔
+
+
+def test_device_mode_keeps_the_manufacturer_processing():
+    cfg = _cfg(**{"recording.audio.mic_processing": "device"})
+    assert M.processing_mode(cfg) == "device" and M.raw_capture(cfg) is False
     got = M.from_config(_cfg(**{"recording.audio.mic_dsp_aec": False, "recording.audio.mic_dsp_ns_db": 0}))
     assert got["aec"] is False and got["ns_db"] == 0.0
 

@@ -577,6 +577,14 @@ def describe() -> str:
         for d in picked:
             note = ("  (기본 마이크로 고르지 않고 따로 한 트랙으로 함께 녹음)" if d.is_mix else "")
             lines.append(f'   "{d.name}"{"  <- 기본" if d.is_default else ""}{note}')
+            if kind == "microphone":
+                try:
+                    from .wasapi_mode import describe_effects
+                    fx = describe_effects(d.name)
+                except Exception:  # noqa: BLE001 — 조사 실패는 줄만 빠짐
+                    fx = ""
+                if fx:
+                    lines.append(f"      {fx}")
         if kind == "microphone":
             default = next((d.name for d in picked if d.is_default), "")
             if mix_only(default, [d.name for d in picked]):
